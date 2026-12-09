@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitLab: collapse tests
 // @namespace    https://github.com/pycz2/gitlab-tests-collapse-userscript
-// @version      2.4.0
-// @description  MR page: toggle button that marks all tests/**/test*.py files as viewed (collapsed) or unviewed (expanded), a code/tests review progress bar, and file/line stats without tests.
+// @version      2.5.0
+// @description  MR page: toggle button that marks all tests/**/test*.py files as viewed (collapsed) or unviewed (expanded), a code/tests review progress bar, file/line stats without tests, a per-MR "Moves" toggle that dims moved code, and a button that expands a whole hidden gap.
 // @match        https://gitlab.com/*/-/merge_requests/*
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/pycz2/gitlab-tests-collapse-userscript/main/gitlab-collapse-tests.user.js
@@ -11,6 +11,161 @@
 
 (() => {
   'use strict';
+
+  // ---------- Moved code detection (pure, tested with `node --test test/*.test.js`) ----------
+
+  const MIN_ALNUM = 20; // A move needs at least this many letters/digits (same threshold as git).
+  const MIN_ANCHOR = 4; // Shorter lines (`}`, `end`, empty) never start a match.
+  const MAX_GAP = 3; // Exact blocks of one move glue together over at most this many changed lines.
+
+  // Ignore indentation and repeated spaces, like `--color-moved-ws=allow-indentation-change`.
+  const norm = (text) => text.trim().replace(/\s+/g, ' ');
+  const alnum = (text) => (text.match(/[\p{L}\p{N}]/gu) || []).length;
+
+  // Run id per line: consecutive line numbers of one file form one run.
+  const runsOf = (lines) => {
+    let run = 0;
+    return lines.map((l, i) => {
+      const prev = lines[i - 1];
+      if (i && !(prev.file === l.file && prev.num + 1 === l.num)) run++;
+      return run;
+    });
+  };
+
+  // removed/added: [{ file, num, text, group }] in document order. `group` names one run of changed
+  // rows with no unchanged line between them (lines of one file and one group sit next to each other).
+  // Returns moves with indexes into those arrays.
+  const findMoves = (removed, added) => {
+    const rn = removed.map((l) => norm(l.text));
+    const an = added.map((l) => norm(l.text));
+    const rRun = runsOf(removed);
+    const aRun = runsOf(added);
+    const byText = new Map();
+    an.forEach((t, j) => {
+      if (alnum(t) < MIN_ANCHOR) return;
+      if (!byText.has(t)) byText.set(t, []);
+      byText.get(t).push(j);
+    });
+
+    // 1. Exact blocks, greedy: for every removed line take the longest equal run on the added side.
+    const usedR = new Uint8Array(removed.length);
+    const usedA = new Uint8Array(added.length);
+    const same = (i, j) =>
+      !usedR[i] && !usedA[j] && rn[i] === an[j];
+    const blocks = [];
+    for (let i = 0; i < removed.length; i++) {
+      if (usedR[i] || alnum(rn[i]) < MIN_ANCHOR) continue;
+      let best = null;
+      for (const j of (byText.get(rn[i]) || []).slice(0, 500)) {
+        if (usedA[j]) continue;
+        let fwd = 1;
+        while (i + fwd < removed.length && j + fwd < added.length &&
+          rRun[i + fwd] === rRun[i] && aRun[j + fwd] === aRun[j] && same(i + fwd, j + fwd)) fwd++;
+        let back = 0;
+        while (i - back > 0 && j - back > 0 &&
+          rRun[i - back - 1] === rRun[i] && aRun[j - back - 1] === aRun[j] && same(i - back - 1, j - back - 1)) back++;
+        let w = 0;
+        for (let k = i - back; k < i + fwd; k++) w += alnum(rn[k]);
+        if (!best || w > best.w) best = { r: i - back, a: j - back, len: back + fwd, w };
+      }
+      if (!best) continue;
+      for (let k = 0; k < best.len; k++) usedR[best.r + k] = usedA[best.a + k] = 1;
+      blocks.push(best);
+    }
+
+    // 2. Glue blocks of the same "from run → to run" pair when the gap between them is small.
+    blocks.sort((x, y) => x.r - y.r);
+    const groups = [];
+    const lastOfPair = new Map();
+    const free = (used, from, to) => {
+      for (let k = from; k < to; k++) if (used[k]) return false;
+      return true;
+    };
+    for (const b of blocks) {
+      const key = `${rRun[b.r]}|${aRun[b.a]}`;
+      const g = lastOfPair.get(key);
+      const gapR = g ? b.r - g.rEnd : -1;
+      const gapA = g ? b.a - g.aEnd : -1;
+      if (g && gapR >= 0 && gapR <= MAX_GAP && gapA >= 0 && gapA <= MAX_GAP &&
+        free(usedR, g.rEnd, b.r) && free(usedA, g.aEnd, b.a)) {
+        g.blocks.push(b);
+        g.w += b.w;
+        g.rEnd = b.r + b.len;
+        g.aEnd = b.a + b.len;
+      } else {
+        const ng = { blocks: [b], w: b.w, rEnd: b.r + b.len, aEnd: b.a + b.len };
+        groups.push(ng);
+        lastOfPair.set(key, ng);
+      }
+    }
+
+    // 3. Build moves; the lines in the gaps are the edits inside the moved block.
+    return groups
+      .filter((g) => g.w >= MIN_ALNUM)
+      .map((g) => {
+        const m = { removed: [], added: [], pairs: [], edited: { removed: [], added: [] }, reindent: false };
+        g.blocks.forEach((b, n) => {
+          for (let k = 0; k < b.len; k++) {
+            m.removed.push(b.r + k);
+            m.added.push(b.a + k);
+          }
+          const next = g.blocks[n + 1];
+          if (!next) return;
+          const gr = [];
+          const ga = [];
+          for (let k = b.r + b.len; k < next.r; k++) gr.push(k);
+          for (let k = b.a + b.len; k < next.a; k++) ga.push(k);
+          const n2 = Math.min(gr.length, ga.length);
+          for (let k = 0; k < n2; k++) m.pairs.push([gr[k], ga[k]]);
+          m.edited.removed.push(...gr.slice(n2));
+          m.edited.added.push(...ga.slice(n2));
+        });
+        // Old and new copies in one run of changed rows (no unchanged line between): only the indentation changed.
+        const g0 = removed[m.removed[0]].group;
+        m.reindent = [...m.removed.map((i) => removed[i]), ...m.added.map((j) => added[j])].every((l) => l.group === g0);
+        return m;
+      });
+  };
+
+  // Char ranges [start, end) that differ between two lines, by word-level LCS.
+  const wordDiff = (a, b) => {
+    const tok = (s) => s.match(/\w+|\s+|[^\w\s]/g) || [];
+    const ta = tok(a);
+    const tb = tok(b);
+    if (ta.length * tb.length > 160000) return { a: a ? [[0, a.length]] : [], b: b ? [[0, b.length]] : [] };
+    const dp = Array.from({ length: ta.length + 1 }, () => new Uint16Array(tb.length + 1));
+    for (let i = ta.length - 1; i >= 0; i--)
+      for (let j = tb.length - 1; j >= 0; j--)
+        dp[i][j] = ta[i] === tb[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    const ka = new Array(ta.length).fill(false);
+    const kb = new Array(tb.length).fill(false);
+    for (let i = 0, j = 0; i < ta.length && j < tb.length; ) {
+      if (ta[i] === tb[j]) {
+        ka[i++] = kb[j++] = true;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) i++;
+      else j++;
+    }
+    const ranges = (toks, kept) => {
+      const out = [];
+      let pos = 0;
+      toks.forEach((t, i) => {
+        const end = pos + t.length;
+        if (!kept[i]) {
+          const last = out[out.length - 1];
+          if (last && last[1] === pos) last[1] = end;
+          else out.push([pos, end]);
+        }
+        pos = end;
+      });
+      return out.filter(([s, e]) => /\S/.test((toks.join('')).slice(s, e)));
+    };
+    return { a: ranges(ta, ka), b: ranges(tb, kb) };
+  };
+
+  if (typeof document === 'undefined') {
+    module.exports = { findMoves, wordDiff, norm, alnum };
+    return;
+  }
 
   // File inside a `tests/` dir (any depth) with a `test*.py` name.
   const TEST_FILE = /(^|\/)tests\/(.+\/)?test[^/]*\.py$/;
@@ -65,6 +220,32 @@
     .tm-check { display: flex; color: #2da160; opacity: 0; transform: scale(.6); transition: opacity .3s, transform .3s; }
     .tm-all .tm-seg { --c1: #52d68f; --c2: #1f9d5c; }
     .tm-all .tm-check { opacity: 1; transform: scale(1); }
+
+    /* "Moves" toggle. */
+    .tm-moves { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; margin: 0; }
+    .tm-moves input { margin: 0; cursor: pointer; }
+
+    /* Moved code: zebra colors alternate between neighbor blocks; both copies of a block share one. */
+    .tm-z0 { --tm-z: #a371f7; }
+    .tm-z1 { --tm-z: #22b5a8; }
+    td.rd-line-content.tm-mv, td.rd-line-number.tm-mv {
+      background: var(--gl-background-color-subtle, rgba(127, 127, 127, .08)) !important;
+    }
+    td.rd-line-content.tm-mv .rd-line-text { opacity: .4; filter: grayscale(1); }
+    td.rd-line-number.tm-mv { opacity: .55; }
+    td.tm-mv-edge { box-shadow: inset 3px 0 0 var(--tm-z) !important; }
+    td[data-change="removed"] .tm-word { background: rgba(248, 81, 73, .45); border-radius: 2px; }
+    td[data-change="added"] .tm-word { background: rgba(46, 160, 67, .5); border-radius: 2px; }
+    td.rd-line-content.tm-has-tag { position: relative; }
+    .tm-mv-tag {
+      position: absolute; right: 6px; top: 50%; transform: translateY(-50%); z-index: 1;
+      padding: 0 7px; border: 1px solid var(--tm-z); border-radius: 999px; cursor: pointer;
+      font: 600 11px/16px var(--default-regular-font, sans-serif); color: var(--tm-z);
+      background: var(--gl-background-color-default, #fff);
+    }
+    .tm-mv-tag:hover { background: color-mix(in srgb, var(--tm-z) 15%, var(--gl-background-color-default, #fff)); }
+    @keyframes tm-flash { from { outline-color: var(--tm-z); } to { outline-color: transparent; } }
+    td.tm-flash { outline: 2px solid transparent; outline-offset: -2px; animation: tm-flash 1.5s ease-out; }
   `;
 
   const segment = (cls, title, icon) =>
@@ -197,6 +378,251 @@
     return e;
   };
 
+  // ---------- Moved code: DOM side (Rapid Diffs only, inline and parallel views) ----------
+
+  // The toggle is stored per MR.
+  const MOVES_KEY = (() => {
+    const m = location.pathname.match(/^\/(.+?)\/-\/merge_requests\/(\d+)/);
+    return m ? `tm-moves:${m[1]}!${m[2]}` : 'tm-moves';
+  })();
+  const loadMovesOn = () => {
+    try {
+      return localStorage.getItem(MOVES_KEY) === '1';
+    } catch {
+      return false;
+    }
+  };
+  const saveMovesOn = (on) => {
+    try {
+      if (on) localStorage.setItem(MOVES_KEY, '1');
+      else localStorage.removeItem(MOVES_KEY);
+    } catch {}
+  };
+  let movesOn = loadMovesOn();
+  let movesSig = '';
+  let movesCount = 0;
+  const origHtml = new Map(); // <pre> → its HTML before word highlight
+
+  const lineCells = () => document.querySelectorAll('diff-file td.rd-line-content[data-change]');
+
+  // Every removed/added line on the page. Inline view: one content cell per row;
+  // parallel view: both sides in one row, cells carry `data-position`.
+  const collectLines = () => {
+    const removed = [];
+    const added = [];
+    let row = 0;
+    let group = 0;
+    for (const file of document.querySelectorAll('diff-file')) {
+      let data = {};
+      try {
+        data = JSON.parse(file.dataset.fileData);
+      } catch {}
+      group++;
+      for (const tr of file.querySelectorAll('tr[data-hunk-lines], tr[data-hunk-header]')) {
+        const changed = tr.querySelectorAll('td.rd-line-content[data-change]');
+        // An unchanged line or a hunk header ends the current run of changed rows.
+        if (!changed.length) {
+          group++;
+          continue;
+        }
+        for (const cell of changed) {
+          const isRemoved = cell.dataset.change === 'removed';
+          if (!isRemoved && cell.dataset.change !== 'added') continue;
+          const side = isRemoved ? 'old' : 'new';
+          const link = tr.querySelector(`td.rd-line-number[data-position="${side}"] a[data-line-number]`);
+          const pre = cell.querySelector('.rd-line-text');
+          if (!link || !pre) continue;
+          const parallel = cell.hasAttribute('data-position');
+          (isRemoved ? removed : added).push({
+            file: file.id,
+            path: (isRemoved ? data.old_path : data.new_path) || '',
+            num: Number(link.dataset.lineNumber),
+            text: pre.textContent.replace(/\n$/, ''),
+            group,
+            row: row++,
+            cell,
+            pre,
+            // Cells to dim: the content cell and its line numbers.
+            cells: [cell, ...(parallel ? [link.parentElement] : tr.querySelectorAll('td.rd-line-number'))],
+            // The cell that carries the zebra stripe: the left edge of this side.
+            edge: parallel ? link.parentElement : tr.firstElementChild,
+          });
+        }
+      }
+    }
+    return { removed, added };
+  };
+
+  // Wrap char ranges of a highlighted line in <span class="tm-word">, across GitLab's syntax spans.
+  const highlightWords = (pre, ranges) => {
+    if (!ranges.length) return;
+    if (!origHtml.has(pre)) origHtml.set(pre, pre.innerHTML);
+    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    let pos = 0;
+    for (const node of nodes) {
+      const start = pos;
+      const end = (pos += node.data.length);
+      const cuts = ranges.filter(([s, e]) => s < end && e > start);
+      if (!cuts.length) continue;
+      const frag = document.createDocumentFragment();
+      let p = start;
+      for (const [s, e] of cuts) {
+        const a = Math.max(s, start);
+        const b = Math.min(e, end);
+        if (a > p) frag.append(node.data.slice(p - start, a - start));
+        const w = document.createElement('span');
+        w.className = 'tm-word';
+        w.textContent = node.data.slice(a - start, b - start);
+        frag.append(w);
+        p = b;
+      }
+      if (p < end) frag.append(node.data.slice(p - start));
+      node.replaceWith(frag);
+    }
+  };
+
+  const clearMoves = () => {
+    for (const c of document.querySelectorAll('.tm-mv, .tm-mv-edit, .tm-mv-edge, .tm-has-tag')) {
+      c.classList.remove('tm-mv', 'tm-mv-edit', 'tm-mv-edge', 'tm-has-tag', 'tm-z0', 'tm-z1');
+    }
+    for (const t of document.querySelectorAll('.tm-mv-tag')) t.remove();
+    for (const [pre, html] of origHtml) if (pre.isConnected) pre.innerHTML = html;
+    origHtml.clear();
+  };
+
+  const basename = (p) => p.split('/').pop();
+  const where = (target, self) =>
+    target.file === self.file ? `line ${target.num}` : `${basename(target.path)}:${target.num}`;
+
+  const addTag = (line, text, target, zebra) => {
+    const tag = el('button', `tm-mv-tag ${zebra}`, '');
+    tag.type = 'button';
+    tag.textContent = text;
+    tag.title = `${target.path}:${target.num} — click to scroll there`;
+    tag.addEventListener('click', (e) => {
+      e.stopPropagation();
+      target.cell.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      target.cell.classList.remove('tm-flash');
+      void target.cell.offsetWidth; // restart the animation
+      target.cell.classList.add('tm-flash');
+    });
+    line.cell.classList.add('tm-has-tag');
+    line.cell.append(tag);
+  };
+
+  const applyMoves = (moves, removed, added) => {
+    moves.forEach((m, k) => {
+      const zebra = `tm-z${k % 2}`;
+      const mark = (line, cls) => {
+        for (const c of line.cells) c.classList.add(cls, zebra);
+        line.edge.classList.add('tm-mv-edge', zebra);
+      };
+      m.removed.forEach((i) => mark(removed[i], 'tm-mv'));
+      m.added.forEach((j) => mark(added[j], 'tm-mv'));
+      m.edited.removed.forEach((i) => mark(removed[i], 'tm-mv-edit'));
+      m.edited.added.forEach((j) => mark(added[j], 'tm-mv-edit'));
+      for (const [i, j] of m.pairs) {
+        mark(removed[i], 'tm-mv-edit');
+        mark(added[j], 'tm-mv-edit');
+        const d = wordDiff(removed[i].text, added[j].text);
+        highlightWords(removed[i].pre, d.a);
+        highlightWords(added[j].pre, d.b);
+      }
+      // The tag goes on the first line of each copy.
+      const first = (list) => list.reduce((x, y) => (y.row < x.row ? y : x));
+      const r0 = first([...m.removed, ...m.pairs.map(([i]) => i), ...m.edited.removed].map((i) => removed[i]));
+      const a0 = first([...m.added, ...m.pairs.map(([, j]) => j), ...m.edited.added].map((j) => added[j]));
+      addTag(r0, m.reindent ? 're-indented' : `moved to ${where(a0, r0)}`, a0, zebra);
+      addTag(a0, m.reindent ? 're-indented' : `moved from ${where(r0, a0)}`, r0, zebra);
+    });
+  };
+
+  // Recompute only when the set of lines on the page or the toggle changes.
+  const updateMoves = () => {
+    const sig = `${lineCells().length}|${movesOn}`;
+    if (sig === movesSig) return;
+    clearMoves();
+    const { removed, added } = collectLines();
+    const moves = findMoves(removed, added);
+    movesCount = moves.length;
+    if (movesOn) applyMoves(moves, removed, added);
+    movesSig = sig;
+  };
+
+  // ---------- Expand-all button in hunk headers ----------
+
+  const lineNums = (row) => {
+    const n = (p) => Number(row.querySelector(`td.rd-line-number[data-position="${p}"] a[data-line-number]`)?.dataset.lineNumber);
+    return { old: n('old'), new: n('new') };
+  };
+
+  const expandAll = async (hdr, btn) => {
+    const native = hdr.querySelector('button[data-expand-direction]');
+    const rows = [...hdr.closest('table').querySelectorAll('[data-hunk-lines], [data-hunk-header]')];
+    const i = rows.indexOf(hdr);
+    const before = rows.slice(0, i).findLast((r) => 'hunkLines' in r.dataset);
+    const after = rows.slice(i + 1).find((r) => 'hunkLines' in r.dataset);
+    // Between two hunks GitLab can load the whole gap itself (its own ↕ mode).
+    if (before && after) {
+      native.dataset.expandDirection = 'both';
+      native.click();
+      return;
+    }
+    // At the top or bottom of the file GitLab's ↕ mode fails, so load the lines the same way by hand.
+    let data = {};
+    try {
+      data = JSON.parse(hdr.closest('diff-file').dataset.fileData);
+    } catch {}
+    const n = lineNums(after || before);
+    const params = after
+      ? { since: 1, to: n.new - 1, offset: n.new - n.old, bottom: false }
+      : { since: n.new + 1, to: 100000, offset: n.new - n.old, bottom: true }; // the server cuts `to` at the file end
+    if (!data.diff_lines_path || Number.isNaN(params.offset)) {
+      native.click();
+      return;
+    }
+    const view = data.viewer === 'text_parallel' ? 'parallel' : 'inline';
+    btn.disabled = true;
+    try {
+      const res = await fetch(`${data.diff_lines_path}?${new URLSearchParams({ unfold: false, ...params, view })}`, {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      hdr.insertAdjacentHTML(after ? 'beforebegin' : 'afterend', await res.text());
+      hdr.remove();
+    } catch (e) {
+      btn.disabled = false;
+      console.error('[gitlab-collapse-tests] expand all failed', e);
+    }
+  };
+
+  const addExpandAllButtons = () => {
+    for (const hdr of document.querySelectorAll('diff-file tr[data-hunk-header]')) {
+      const box = hdr.querySelector('.rd-hunk-header-buttons');
+      if (!box || box.querySelector('.tm-expand-all')) continue;
+      const dirs = [...box.querySelectorAll('button[data-expand-direction]')].map((b) => b.dataset.expandDirection);
+      if (!dirs.length || dirs.includes('both')) continue;
+      const href = box.querySelector('use')?.getAttribute('href')?.replace(/#.*$/, '#expand');
+      const btn = el('button', 'rd-expand-lines-button tm-expand-all', href ? `<svg class="s16"><use href="${href}"></use></svg>` : '↕');
+      btn.type = 'button';
+      btn.title = 'Show all hidden lines';
+      btn.setAttribute('aria-label', 'Show all hidden lines');
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        expandAll(hdr, btn);
+      });
+      box.append(btn);
+    }
+  };
+
+  const toggleMoves = (e) => {
+    movesOn = e.target.checked;
+    saveMovesOn(movesOn);
+    tick();
+  };
+
   // GitLab can render the MR actions (thread counter, "Your review") more than once,
   // e.g. in the floating header, so add the controls next to every copy.
   // "Your review" exists only while a review is in progress, so it is not the only anchor.
@@ -226,7 +652,24 @@
       else if (counter) counter.after(btn);
       else host.append(btn);
     }
-    return [bar, btn];
+    let moves = host.querySelector(':scope > .tm-moves');
+    if (!moves) {
+      moves = el(
+        'label',
+        'tm-moves btn gl-button btn-default btn-md',
+        '<input type="checkbox"><span class="gl-button-text"></span>',
+      );
+      moves.title =
+        'Highlight moved code for this MR: code moved without changes is dimmed, only the edits inside it stay bright';
+      moves.querySelector('input').addEventListener('change', toggleMoves);
+      btn.after(moves);
+    }
+    return [bar, btn, moves];
+  };
+
+  const renderMoves = (label) => {
+    label.querySelector('input').checked = movesOn;
+    label.querySelector('.gl-button-text').textContent = `Moves (${movesCount})`;
   };
 
   const tick = () => {
@@ -239,12 +682,20 @@
     }
     // Tabs switch without a page reload, so show the controls only while "Changes" is active.
     const show = Boolean(document.querySelector('.merge-request-tabs .diffs-tab.active') && files.length);
+    // Moves and expand-all work with Rapid Diffs only.
+    const rapid = show && Boolean(document.querySelector('diff-file'));
+    if (rapid) {
+      updateMoves();
+      addExpandAllButtons();
+    }
     for (const host of hosts()) {
-      const [bar, btn] = mount(host);
+      const [bar, btn, moves] = mount(host);
       bar.style.display = btn.style.display = show ? '' : 'none';
+      moves.style.display = rapid ? '' : 'none';
       if (!show) continue;
       renderBar(bar, files);
       renderButton(btn, testsOf(files));
+      if (rapid) renderMoves(moves);
     }
   };
 

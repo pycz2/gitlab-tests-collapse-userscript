@@ -6,11 +6,19 @@ A Tampermonkey userscript for GitLab merge request pages. It adds:
 - a **review progress bar** in the sticky header, left of all buttons. The left part is code (blue, `</>` icon), the right part is tests (amber, flask icon); their widths are proportional to the changed lines. The icon sits on a knob that rides on the fill edge. Each part fills as you mark its files "Viewed", shows its percentage, and glows when it is fully reviewed. When everything is viewed, the bar turns green and a ✓ appears. Hover a part to see the exact numbers;
 - two counters next to the total file/line counter:
   - **w/o tests: N files +X −Y** — the changes without tests;
-  - **to review: N files +X −Y** — the files that are not marked "Viewed" yet. It updates when you mark or unmark a file.
+  - **to review: N files +X −Y** — the files that are not marked "Viewed" yet. It updates when you mark or unmark a file;
+- a **Moves (N)** checkbox in the sticky header. N is the number of moved blocks the script found. The checkbox is saved per MR and is off by default. When it is on, the diff works like `git diff --color-moved=dimmed-zebra`:
+  - code that was moved without changes turns grey and dim, so a moved function no longer looks like two big red and green walls;
+  - lines that were changed inside a moved block keep their red/green color, and the changed words are highlighted;
+  - a colored stripe on the left marks each moved block. Neighbor blocks alternate two colors, and both copies of a block share one;
+  - the first line of each copy has a tag such as `moved from user_authorizable.rb:101` or `moved to line 321`. Click it to jump to the other copy. A block that only changed its indentation in place is tagged `re-indented`.
+
+  The search ignores indentation, so code moved into a class or an `if` still counts. A block needs at least 20 letters and digits to count as a move, so lone `end` or `}` lines are never matched. Moves between files are found too;
+- a **↕ Show all hidden lines** button next to GitLab's ↑/↓ arrows between hunks. One click expands the whole hidden gap, including the gaps at the top and the bottom of a file.
 
 A test file is any `test*.py` inside a `tests/` directory at any depth (`tests/unit/test_foo.py`). `tests/conftest.py` and other helpers do not count as tests. The rule is the `TEST_FILE` constant at the top of the script.
 
-Works in both diff views: Rapid Diffs and the classic view.
+"Collapse tests", the progress bar and the counters work in both diff views: Rapid Diffs and the classic view. "Moves" and the ↕ button work in Rapid Diffs only (GitLab's default view), in both inline and side-by-side modes.
 
 ## Install
 
@@ -19,7 +27,17 @@ Works in both diff views: Rapid Diffs and the classic view.
 
 Tampermonkey checks for updates via `@updateURL`. Bump `@version` on every change, otherwise the update is not picked up.
 
+## Tests
+
+The move detection is plain JS with no DOM, so it runs under Node:
+
+```bash
+node --test test/*.test.js
+```
+
 ## Limitations
 
 - `@match` covers `gitlab.com` only. For a self-hosted GitLab, add your own `@match` line.
+- "Moves" sees only the lines GitLab has rendered. Files that GitLab collapses as too large are not searched until you load them.
+- The ↕ button at the top or bottom of a file calls GitLab's internal `diff_lines` endpoint directly, because GitLab's own "expand all" mode fails there. If GitLab changes that endpoint, the button stops working there and logs the error to the browser console.
 - The classic view relies on GitLab's internal Pinia stores (`legacyDiffs`, `codeReview`). If GitLab renames them, that part breaks.
