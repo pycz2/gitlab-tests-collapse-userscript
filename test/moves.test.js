@@ -87,3 +87,17 @@ test('wordDiff marks a replaced word on both sides', () => {
   assert.deepEqual(d.a, [[4, 12]]);
   assert.deepEqual(d.b, [[4, 12]]);
 });
+
+const { findOccurrences } = require('../gitlab-collapse-tests.user.js');
+
+test('findOccurrences matches a word only as a whole word', () => {
+  assert.deepEqual(findOccurrences('user = users[user_id] or user', 'user'), [[0, 4], [25, 29]]);
+});
+
+test('findOccurrences matches symbols as plain substrings', () => {
+  assert.deepEqual(findOccurrences('a->b->c', '->'), [[1, 3], [4, 6]]);
+});
+
+test('findOccurrences does not overlap matches', () => {
+  assert.deepEqual(findOccurrences('====', '=='), [[0, 2], [2, 4]]);
+});

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GitLab: collapse tests
 // @namespace    https://github.com/pycz2/gitlab-tests-collapse-userscript
-// @version      2.5.0
-// @description  MR page: toggle button that marks all tests/**/test*.py files as viewed (collapsed) or unviewed (expanded), a code/tests review progress bar, file/line stats without tests, a per-MR "Moves" toggle that dims moved code, and a button that expands a whole hidden gap.
+// @version      2.6.0
+// @description  MR page: toggle button that marks all tests/**/test*.py files as viewed (collapsed) or unviewed (expanded), a code/tests review progress bar, file/line stats without tests, a per-MR "Moves" toggle that dims moved code, a button that expands a whole hidden gap, full width for added/deleted files in the side-by-side view, and frames around every copy of the selected text.
 // @match        https://gitlab.com/*/-/merge_requests/*
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/pycz2/gitlab-tests-collapse-userscript/main/gitlab-collapse-tests.user.js
@@ -162,8 +162,24 @@
     return { a: ranges(ta, ka), b: ranges(tb, kb) };
   };
 
+  // Char ranges [start, end) of `needle` in `text`, without overlaps.
+  // A word (letters, digits, `_`) matches only as a whole word; anything else matches as a plain substring.
+  const findOccurrences = (text, needle, wholeWord = /^\w+$/.test(needle)) => {
+    const out = [];
+    if (!needle) return out;
+    const isWord = (ch) => ch !== undefined && /\w/.test(ch);
+    for (let i = text.indexOf(needle); i !== -1; i = text.indexOf(needle, i)) {
+      const end = i + needle.length;
+      if (!wholeWord || (!isWord(text[i - 1]) && !isWord(text[end]))) {
+        out.push([i, end]);
+        i = end;
+      } else i++;
+    }
+    return out;
+  };
+
   if (typeof document === 'undefined') {
-    module.exports = { findMoves, wordDiff, norm, alnum };
+    module.exports = { findMoves, wordDiff, norm, alnum, findOccurrences };
     return;
   }
 
@@ -244,6 +260,14 @@
       background: var(--gl-background-color-default, #fff);
     }
     .tm-mv-tag:hover { background: color-mix(in srgb, var(--tm-z) 15%, var(--gl-background-color-default, #fff)); }
+    /* Added or deleted file in the side-by-side view: hide the empty half, the code takes the full width. */
+    diff-file.tm-only-new .rd-hunk-lines-parallel, diff-file.tm-only-old .rd-hunk-lines-parallel { grid-template-columns: 50px 1fr; }
+    diff-file.tm-only-new .rd-hunk-lines-parallel > td[data-position="old"],
+    diff-file.tm-only-old .rd-hunk-lines-parallel > td[data-position="new"] { display: none; }
+
+    /* Every copy of the selected text. */
+    .tm-same { box-shadow: 0 0 0 1px #e5a50a; border-radius: 2px; background: rgba(229, 165, 10, .14); }
+
     @keyframes tm-flash { from { outline-color: var(--tm-z); } to { outline-color: transparent; } }
     td.tm-flash { outline: 2px solid transparent; outline-offset: -2px; animation: tm-flash 1.5s ease-out; }
   `;
@@ -453,10 +477,14 @@
     return { removed, added };
   };
 
-  // Wrap char ranges of a highlighted line in <span class="tm-word">, across GitLab's syntax spans.
   const highlightWords = (pre, ranges) => {
     if (!ranges.length) return;
     if (!origHtml.has(pre)) origHtml.set(pre, pre.innerHTML);
+    wrapRanges(pre, ranges, 'tm-word');
+  };
+
+  // Wrap char ranges of a highlighted line in <span class="cls">, across GitLab's syntax spans.
+  const wrapRanges = (pre, ranges, cls) => {
     const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
     const nodes = [];
     while (walker.nextNode()) nodes.push(walker.currentNode);
@@ -473,7 +501,7 @@
         const b = Math.min(e, end);
         if (a > p) frag.append(node.data.slice(p - start, a - start));
         const w = document.createElement('span');
-        w.className = 'tm-word';
+        w.className = cls;
         w.textContent = node.data.slice(a - start, b - start);
         frag.append(w);
         p = b;
@@ -543,13 +571,131 @@
   const updateMoves = () => {
     const sig = `${lineCells().length}|${movesOn}`;
     if (sig === movesSig) return;
+    // The word frames live inside the same lines, so take them off first and put them back after.
+    const same = sameKey;
+    if (same) clearSame();
     clearMoves();
     const { removed, added } = collectLines();
     const moves = findMoves(removed, added);
     movesCount = moves.length;
     if (movesOn) applyMoves(moves, removed, added);
     movesSig = sig;
+    if (same) applySame(same);
   };
+
+  // ---------- Full width for added and deleted files in the side-by-side view ----------
+
+  // A file where every row has an empty left half (added file) or an empty right half (deleted file).
+  const markOneSided = () => {
+    for (const file of document.querySelectorAll('diff-file')) {
+      const rows = file.querySelectorAll('tr.rd-hunk-lines-parallel');
+      if (file.dataset.tmRows === String(rows.length)) continue;
+      file.dataset.tmRows = rows.length;
+      const empty = (r, p) => r.querySelector(`td.rd-line-content[data-position="${p}"]`)?.classList.contains('rd-line-number-empty');
+      const all = (p) => rows.length > 0 && [...rows].every((r) => empty(r, p));
+      file.classList.toggle('tm-only-new', all('old'));
+      file.classList.toggle('tm-only-old', all('new'));
+    }
+  };
+
+  // ---------- Frames around every copy of the selected text ----------
+
+  const SAME_MAX = 2000; // stop after this many frames on huge MRs
+  let sameKey = '';
+  let pointerDown = false;
+  let sameTimer = 0;
+
+  const codeLine = (node) => (node?.nodeType === 1 ? node : node?.parentElement)?.closest('diff-file .rd-line-text');
+
+  // Char offset of a DOM position inside a line, and back: frames change the DOM under the selection.
+  const textOffset = (pre, node, offset) => {
+    const r = document.createRange();
+    r.setStart(pre, 0);
+    r.setEnd(node, offset);
+    return r.toString().length;
+  };
+  const rangeAt = (pre, start, end) => {
+    const r = document.createRange();
+    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    let pos = 0;
+    let startSet = false;
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const next = pos + node.data.length;
+      if (!startSet && start <= next) {
+        r.setStart(node, start - pos);
+        startSet = true;
+      }
+      if (startSet && end <= next) {
+        r.setEnd(node, end - pos);
+        return r;
+      }
+      pos = next;
+    }
+    return null;
+  };
+
+  const clearSame = () => {
+    const parents = new Set();
+    for (const s of document.querySelectorAll('span.tm-same')) {
+      parents.add(s.parentNode);
+      s.replaceWith(...s.childNodes);
+    }
+    for (const p of parents) p.normalize();
+    sameKey = '';
+  };
+
+  const applySame = (needle) => {
+    let count = 0;
+    for (const pre of document.querySelectorAll('diff-file .rd-line-text')) {
+      if (count >= SAME_MAX) break;
+      const ranges = findOccurrences(pre.textContent, needle).slice(0, SAME_MAX - count);
+      if (!ranges.length) continue;
+      count += ranges.length;
+      wrapRanges(pre, ranges, 'tm-same');
+    }
+    sameKey = needle;
+  };
+
+  const onSelection = () => {
+    const sel = getSelection();
+    const collapsed = !sel || sel.isCollapsed || !sel.rangeCount;
+    const pre = collapsed ? null : codeLine(sel.anchorNode);
+    const inOneLine = Boolean(pre && codeLine(sel.focusNode) === pre);
+    // A selection over several lines: leave the frames alone, removing them would break that selection.
+    if (!collapsed && !inOneLine) return;
+    const text = inOneLine ? sel.toString().trim() : '';
+    const key = text && text.length <= 200 ? text : '';
+    if (key === sameKey) return;
+    let saved = null;
+    if (inOneLine) {
+      const r = sel.getRangeAt(0);
+      saved = [textOffset(pre, r.startContainer, r.startOffset), textOffset(pre, r.endContainer, r.endOffset)];
+    }
+    clearSame();
+    if (key) applySame(key);
+    // Put the selection back where it was.
+    const restored = saved && rangeAt(pre, ...saved);
+    if (restored) {
+      sel.removeAllRanges();
+      sel.addRange(restored);
+    }
+  };
+
+  // Wait until the mouse is up: changing the DOM during a drag breaks the drag.
+  document.addEventListener('mousedown', () => {
+    pointerDown = true;
+  });
+  document.addEventListener('mouseup', () => {
+    pointerDown = false;
+    clearTimeout(sameTimer);
+    sameTimer = setTimeout(onSelection, 0);
+  });
+  document.addEventListener('selectionchange', () => {
+    if (pointerDown) return;
+    clearTimeout(sameTimer);
+    sameTimer = setTimeout(onSelection, 200);
+  });
 
   // ---------- Expand-all button in hunk headers ----------
 
@@ -687,6 +833,7 @@
     if (rapid) {
       updateMoves();
       addExpandAllButtons();
+      markOneSided();
     }
     for (const host of hosts()) {
       const [bar, btn, moves] = mount(host);
